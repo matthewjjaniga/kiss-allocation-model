@@ -4,6 +4,9 @@ on:
   schedule:
     - cron: '30 11 * * *'   # daily, 6:30 AM New York (winter time)
   workflow_dispatch: {}
+  push:
+    branches: [main]
+    paths: ['allocation-model.html', 'refresh.py', '.github/workflows/**']
 
 permissions:
   contents: write

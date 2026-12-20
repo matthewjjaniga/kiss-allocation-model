@@ -75,6 +75,7 @@ input.ass{width:56px;font:inherit;font-size:13px;text-align:right;border:1px sol
 .empty{color:var(--muted);font-style:italic}
 .tw{overflow-x:auto;max-width:100%}
 .tw table{min-width:560px}
+.grid th.gs,.grid td.gs{border-left:1px solid #C3CCD8}.grid tr.gh th{background:#fff;color:var(--navy);font-size:13.5px;letter-spacing:.2px;border-top:0;border-bottom:2px solid var(--navy);padding-top:2px}.grid tr.gh th:first-child{border-bottom:0}.grid td:first-child{white-space:nowrap}
 </style>
 </head>
 <body>
@@ -108,7 +109,7 @@ input.ass{width:56px;font:inherit;font-size:13px;text-align:right;border:1px sol
       // muni funds' 30-day SEC yields and their date (Vanguard fund pages); moved weekly by price change over duration
       sec1: 3.23, sec2: 3.53, sec3: 3.97, sec4: 4.47, secDate: '2026-12-01',
       // haircut in yield points taken off each muni fund's yield
-      hc1: 0.10, hc2: 0.25, hc3: 0.50, hc4: 0.75,
+      mr1: 65, mr2: 65, mr3: 65, mr4: 65,
     },
     eq: { intl: 15, dislCap: 5, dislPos: 2.5 },
     m3: { fullSize: 2.5, assumed: {} },
@@ -458,7 +459,7 @@ input.ass{width:56px;font:inherit;font-size:13px;text-align:right;border:1px sol
     if (C.pts.length < 4) { out.ok = false; out.reason = 'Treasury yields are missing, so the buckets cannot be scored.'; return out; }
     const y = (d) => interp(C.pts, Math.max(d, 0.25));
     const TG = R.TD;                      // roll-down is a price gain, taxed at the long-term gain rate (with any state tax)
-    const hcOf = (k) => { const v = F['hc' + (k + 1)]; return isNum(v) ? v : 0; };
+    const reqOf = (k) => { const v = F['mr' + (k + 1)]; return isNum(v) ? v : 65; };   // muni discount required: muni yield as % of Treasuries
     const mcurve = (x) => { const r = muniRatioAt(S, x); return r == null ? null : r * y(x); };
     // Treasury funds first: yield at the fund's reference maturity less expenses, roll-down over the next year at its duration
     const T = BUCKETS.map((b) => {
@@ -477,22 +478,22 @@ input.ass{width:56px;font:inherit;font-size:13px;text-align:right;border:1px sol
       return { y: sec, date: secDate, moved: false };
     };
     const rows = BUCKETS.map((b, k) => {
-      const t = T[k], hc = hcOf(k), fy = fundYield(b, k);
+      const t = T[k], req = reqOf(k), fy = fundYield(b, k);
       const hasMuni = R.taxable && muniRatioAt(S, b.md) != null && fy != null;   // munis belong in taxable accounts only
       const ratio = hasMuni ? muniRatioAt(S, b.md) : null;
       const aaa = hasMuni ? mcurve(b.md) : null;
-      const muniGross = hasMuni ? fy.y - hc : null;                         // fund yield (net of expenses) less the haircut, before tax
+      const muniGross = hasMuni ? fy.y : null;                              // fund yield, net of expenses, before tax
       const mm = Math.max(b.md, 1), mroll = hasMuni ? b.md * (mcurve(mm) - mcurve(mm - 1)) : null;
       const muniAfterTax = hasMuni ? muniGross * (1 - R.TS) : null;          // free of federal tax, taxed by the state
       const muniScore = hasMuni ? muniAfterTax + mroll * (1 - TG) : null;
       const tEq = tAt(b.md);                                                // Treasuries at the muni fund's duration
       const tyAt = interp(BUCKETS.map((bb, kk) => [bb.d, T[kk].ty]), b.md);  // Treasury fund yield at the same duration
-      const muniPct = hasMuni && tyAt > 0 ? 100 * fy.y / tyAt : null;       // fund yield before the discount, as % of Treasuries
+      const muniPct = hasMuni && tyAt > 0 ? 100 * fy.y / tyAt : null;       // muni discount: fund yield as % of Treasuries at the same duration
       const adv = hasMuni ? muniScore - tEq : null;
-      const flip = hasMuni && R.TS < 1 ? (adv + hc * (1 - R.TS)) / (1 - R.TS) : null;   // haircut, in points, that erases the advantage
+      const margin = hasMuni && isNum(muniPct) ? muniPct - req : null;     // points of Treasury yield above the required discount
       return {
         id: b.id, label: b.label, d: b.d, md: b.md, tsy: b.tsy, muni: b.muni, y: t.ty, roll: t.roll, tsyAfterTax: t.after, tsyScore: t.score,
-        ratio, aaa, hc, mroll, muniPct, fundY: fy ? fy.y : null, fundDate: fy ? fy.date : null, fundMoved: fy ? fy.moved : false, muniGross, muniAfterTax, muniScore, tEq, adv, flip, muniWins: hasMuni && adv > 0,
+        ratio, aaa, req, margin, mroll, muniPct, fundY: fy ? fy.y : null, fundDate: fy ? fy.date : null, fundMoved: fy ? fy.moved : false, muniGross, muniAfterTax, muniScore, tEq, adv, muniWins: hasMuni && isNum(margin) && margin >= 0,
       };
     });
     out.muniCurve = MUNI_CURVE; out.fundNote = FUND_NOTE;
@@ -542,7 +543,7 @@ input.ass{width:56px;font:inherit;font-size:13px;text-align:right;border:1px sol
       // Treasury floor, filled from the buckets where munis win by least
       let tsyTot = rows.reduce((s2, r) => s2 + r.tsyW, 0);
       if (tsyTot < floor) {
-        for (const r of rows.filter((x) => x.muniWins).sort((x, y2) => x.adv - y2.adv)) {
+        for (const r of rows.filter((x) => x.muniWins).sort((x, y2) => x.margin - y2.margin)) {
           const need = floor - tsyTot; if (need <= 1e-12) break;
           const mv = Math.min(need, r.muniW); r.muniW -= mv; r.tsyW += mv; tsyTot += mv; r.floorMoved = mv;
         }
@@ -966,8 +967,8 @@ input.ass{width:56px;font:inherit;font-size:13px;text-align:right;border:1px sol
       ${num('fi.tsyFloor', 'Treasury floor, share of bonds', 1, 0, 100, '%')}
       ${num('fi.tipsMax', 'TIPS share of Treasuries, when cheap', 1, 0, 100, '%')}${bps('fi.tipsMargin', 'TIPS open when breakeven is below expected inflation by')}${num('fi.creditCap', 'Credit sleeve cap, share of bonds', 1, 0, 50, '%')}
       ${num('fi.creditPct', 'Credit opens above percentile', 1, 50, 99, '')}
-      <div class="fld" style="margin-top:8px"><span>Muni discount to fund yield</span><label class="sw"><input type="checkbox" id="useMuni"${s.fi.useMuni ? ' checked' : ''}> Use munis</label></div>
-      <div id="muniBody"${s.fi.useMuni ? '' : ' data-off="1"'}>${E.BUCKETS.map((b, k) => bps('fi.hc' + (k + 1), b.label)).join('')}</div></div></div>
+      <div class="fld" style="margin-top:8px"><span>Muni discount required, muni yield as % of Treasury</span><label class="sw"><input type="checkbox" id="useMuni"${s.fi.useMuni ? ' checked' : ''}> Use munis</label></div>
+      <div id="muniBody"${s.fi.useMuni ? '' : ' data-off="1"'}>${E.BUCKETS.map((b, k) => num('fi.mr' + (k + 1), b.label, 1, 0, 150, '%')).join('')}</div></div></div>
     <div class="panel"><div class="hd">Equities and hedges</div><div class="bd">
       ${num('eq.intl', 'International, share of core equity', 1, 0, 100, '%')}${num('eq.dislCap', 'Dislocation sleeve cap, share of equity', 0.5, 0, 25, '%')}
       ${num('eq.dislPos', 'Dislocation position size', 0.5, 0, 25, '%')}${num('disl.gap', 'Flag: behind global equities by at least', 1, 5, 60, '%')}
@@ -1128,9 +1129,10 @@ input.ass{width:56px;font:inherit;font-size:13px;text-align:right;border:1px sol
     for (const i of F.issues) h += `<p class="issue">${esc(i)}</p>`;
     for (const t of F.notes) h += `<p class="note">${esc(t)}</p>`;
     const mOn = F.rows.some((r) => r.muniScore != null);
-    h += `<h3>Treasuries against munis, by maturity bucket</h3><p class="note">Each score is yield after tax plus roll-down after tax. Treasury yields are the curve at each fund's reference maturity, less expenses, at the ${dfmt(F.curve.date)} close. ${mOn ? 'Muni yields are each fund\'s SEC yield moved by its price since that date, less the muni discount, free of federal tax and taxed by the state. Muni roll-down comes from the AAA muni curve. The advantage compares each muni fund with Treasuries of the same duration.' : 'Munis are off.'}</p>
-      <div class="tw"><table><thead><tr><th class="l">Bucket</th><th class="l">Treasury fund</th><th>Duration</th><th>Yield</th><th>After tax</th><th>Roll-down</th><th>Score</th><th class="l">Muni fund</th><th>Duration</th><th>Fund yield</th><th>Discount, bps</th><th>After tax</th><th>Roll-down</th><th>Score</th><th>Treasuries, same duration</th><th>Muni advantage</th><th>Muni yield, % of Treasury</th><th>Discount that flips it</th><th>Bucket weight</th><th>Treasury share</th></tr></thead><tbody>
-      ${F.rows.map((r) => `<tr><td class="l">${esc(r.label)}</td><td class="l g">${esc(r.tsy[0])}</td><td>${r.d.toFixed(1)}</td><td>${pp(r.y)}%</td><td>${pp(r.tsyAfterTax)}%</td><td>${pp(r.roll)}</td><td>${pp(r.tsyScore)}</td><td class="l g">${esc(r.muni[0])}</td><td>${r.md.toFixed(1)}</td><td>${r.fundY == null || r.muniScore == null ? '<span class="chip e">off</span>' : pp(r.fundY) + '%' + (r.fundMoved ? '' : ' <span class="chip stale" title="Not moved by price: no price history after the SEC yield date">as of ' + esc(r.fundDate) + '</span>')}</td><td>${r.muniScore == null ? '—' : Math.round(r.hc * 100)}</td><td>${r.muniAfterTax == null ? '—' : pp(r.muniAfterTax) + '%'}</td><td>${pp(r.mroll)}</td><td>${pp(r.muniScore)}</td><td>${pp(r.tEq)}</td><td class="${isNum(r.adv) ? (r.adv > 0 ? 'pos' : 'neg') : ''}">${pp(r.adv)}</td><td>${isNum(r.muniPct) ? pc(r.muniPct, 0) : '—'}</td><td>${isNum(r.flip) ? Math.round(r.flip * 100) + ' bps' : '—'}</td><td>${pc(r.w * 100)}</td><td>${pc(r.w > 0 ? 100 * r.tsyW / r.w : 0, 0)}</td></tr>`).join('')}
+    h += `<h3>Treasuries against munis, by maturity bucket</h3><p class="note">Each score is yield after tax plus roll-down after tax. Treasury yields are the curve at each fund's reference maturity, less expenses, at the ${dfmt(F.curve.date)} close. ${mOn ? 'Muni yields are each fund\'s SEC yield moved by its price since that date, free of federal tax and taxed by the state. Muni roll-down comes from the AAA muni curve. The muni discount is the muni fund\'s yield as a percent of the Treasury yield at the same duration; munis take a bucket when it is at least the muni discount required, set in Settings.' : 'Munis are off.'}</p>
+      <div class="tw"><table class="grid"><thead><tr class="gh"><th class="l"></th><th class="l gs" colspan="6">Treasuries</th><th class="l gs" colspan="6">Munis</th><th class="l gs" colspan="4">Comparison</th><th class="l gs" colspan="2">Allocation</th></tr>
+      <tr><th class="l">Bucket</th><th class="l gs">Fund</th><th>Duration</th><th>Yield</th><th>After tax</th><th>Roll-down</th><th>Score</th><th class="l gs">Fund</th><th>Duration</th><th>Yield</th><th>After tax</th><th>Roll-down</th><th>Score</th><th class="gs">Treasury score, same duration</th><th>Muni advantage</th><th>Muni discount</th><th>Muni discount required</th><th class="gs">Bucket weight</th><th>Treasury share</th></tr></thead><tbody>
+      ${F.rows.map((r) => `<tr><td class="l">${esc(r.label)}</td><td class="l g gs">${esc(r.tsy[0])}</td><td>${r.d.toFixed(1)}</td><td>${pp(r.y)}%</td><td>${pp(r.tsyAfterTax)}%</td><td>${pp(r.roll)}</td><td>${pp(r.tsyScore)}</td><td class="l g gs">${esc(r.muni[0])}</td><td>${r.md.toFixed(1)}</td><td>${r.fundY == null || r.muniScore == null ? '<span class="chip e">off</span>' : pp(r.fundY) + '%' + (r.fundMoved ? '' : ' <span class="chip stale" title="Not moved by price: no price history after the SEC yield date">as of ' + esc(r.fundDate) + '</span>')}</td><td>${r.muniAfterTax == null ? '—' : pp(r.muniAfterTax) + '%'}</td><td>${pp(r.mroll)}</td><td>${pp(r.muniScore)}</td><td class="gs">${pp(r.tEq)}</td><td>${pp(r.adv)}</td><td class="${isNum(r.margin) ? (r.margin >= 0 ? 'pos' : 'neg') : ''}">${isNum(r.muniPct) ? pc(r.muniPct, 0) : '—'}</td><td>${r.muniScore == null ? '—' : pc(r.req, 0)}</td><td class="gs">${pc(r.w * 100)}</td><td>${pc(r.w > 0 ? 100 * r.tsyW / r.w : 0, 0)}</td></tr>`).join('')}
       </tbody></table></div><p class="note">${esc(F.fundNote)}</p>
       <table><thead><tr><th class="l">Line</th><th class="l">Measured with</th><th>Duration, years</th><th>Share of bonds</th><th>Share of book</th></tr></thead><tbody>
       ${F.lines.map((l) => `<tr><td class="l">${esc(l.label)}</td><td class="l g">${esc(l.proxy)}</td><td>${l.d.toFixed(1)}</td><td>${pc(l.w * 100)}</td><td>${pc(l.w * M.B, 2)}</td></tr>`).join('')}
@@ -1140,7 +1142,7 @@ input.ass{width:56px;font:inherit;font-size:13px;text-align:right;border:1px sol
     h += lineChart({ x: Hs.map((r) => r.m), xfmt: mfmt, right: true, unit: '', runit: '', series: [
       { name: 'Duration target, years (left)', y: Hs.map((r) => r.dur), color: RAMP[0], unit: ' yrs' },
       { name: '10-year less 2-year, points (right)', y: Hs.map((r) => r.slope), color: RAMP[2], right: true, dec: 2 }] });
-    h += `<details><summary>How the fixed income model works</summary><div class="note"><p>The sleeve is split into four maturity buckets. In each, Treasuries are compared with national munis of the same duration on yield after tax plus roll-down. Muni yields are each fund's 30-day SEC yield, moved by its price change since that date over its duration, less the muni discount set in Settings. Roll-down is the yield gained over a year as the holding shortens, taxed as a long-term gain; for munis it comes from the AAA muni curve, held as a percent of the Treasury curve. Each muni fund is compared with Treasuries of the same duration, and the better score takes the bucket. Treasuries, TIPS included, hold at least the Treasury floor, filled from the buckets where munis win by least. Bucket weights start equal, lean toward buckets whose after-tax carry is high for their duration, stay between 10% and 40% (widened to 5% to 55% when the target needs it), and are set so the sleeve meets the duration target.</p><p>TIPS take a share of the Treasury holdings when the five-year breakeven sits below expected inflation by at least the margin set in Settings. The margin allows for tax: in a taxable account the inflation adjustment is taxed each year as ordinary income, so TIPS hedge only part of an inflation surprise after tax, and a small gap is not enough to prefer them. Short TIPS go in place of the short buckets and broad TIPS in place of the longer ones. A credit sleeve opens only when the Baa spread ranks above its threshold percentile of the last 30 years. There is no key-free public AAA muni curve or SEC yield feed, so both are dated public readings built into the page: the SEC yields of ${esc(S0.fi.secDate)} (Vanguard) moved since by fund prices, and the AAA curve of ${esc(E.MUNI_CURVE.date)} (<a href="${esc(E.MUNI_CURVE.url)}" target="_blank" rel="noopener">${esc(E.MUNI_CURVE.source)}</a>).</p></div></details>`;
+    h += `<details><summary>How the fixed income model works</summary><div class="note"><p>The sleeve is split into four maturity buckets. In each, Treasuries are compared with national munis of the same duration on yield after tax plus roll-down. Muni yields are each fund's 30-day SEC yield, moved by its price change since that date over its duration. Roll-down is the yield gained over a year as the holding shortens, taxed as a long-term gain; for munis it comes from the AAA muni curve, held as a percent of the Treasury curve. Munis take a bucket when the fund's yield is at least the muni discount required (65% of the Treasury yield at the same duration by default, set per bucket in Settings). At the default tax rates the after-tax breakeven is about 64%, so 65% asks munis to clear tax parity with a little to spare; the scores and the muni advantage show the after-tax carry, including roll-down, for reference and set the bucket weights. Treasuries, TIPS included, hold at least the Treasury floor, filled from the buckets where munis clear the required discount by least. Bucket weights start equal, lean toward buckets whose after-tax carry is high for their duration, stay between 10% and 40% (widened to 5% to 55% when the target needs it), and are set so the sleeve meets the duration target.</p><p>TIPS take a share of the Treasury holdings when the five-year breakeven sits below expected inflation by at least the margin set in Settings. The margin allows for tax: in a taxable account the inflation adjustment is taxed each year as ordinary income, so TIPS hedge only part of an inflation surprise after tax, and a small gap is not enough to prefer them. Short TIPS go in place of the short buckets and broad TIPS in place of the longer ones. A credit sleeve opens only when the Baa spread ranks above its threshold percentile of the last 30 years. There is no key-free public AAA muni curve or SEC yield feed, so both are dated public readings built into the page: the SEC yields of ${esc(S0.fi.secDate)} (Vanguard) moved since by fund prices, and the AAA curve of ${esc(E.MUNI_CURVE.date)} (<a href="${esc(E.MUNI_CURVE.url)}" target="_blank" rel="noopener">${esc(E.MUNI_CURVE.source)}</a>).</p></div></details>`;
     return h;
   }
 
