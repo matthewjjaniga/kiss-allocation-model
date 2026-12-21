@@ -10,6 +10,9 @@ Run from the folder that holds allocation-model.html:
     python3 refresh.py --diagnose       # one timed test request per source and method; saves nothing
     python3 refresh.py --reuse          # put an existing snapshot.json into this page; fetches nothing
     python3 refresh.py --keep-old       # full refresh that keeps the previous data for any series that fails
+
+With a free FRED API key in the FRED_API_KEY environment variable, FRED series come from FRED's API,
+with the public download as backup. The key is never printed or saved.
     python3 refresh.py --allow-python   # also try Python's own HTTPS client after curl
 
 If multpl.com cannot be reached, the S&P 500 price, CAPE, dividend yield and earnings come from
@@ -171,6 +174,22 @@ def _urllib_get(url):
     return box['text']
 
 
+FRED_KEY = os.environ.get('FRED_API_KEY', '').strip()   # optional; read from the environment, never printed or saved
+HOST_FAILS = {}                                          # series in a row that a host refused this run
+HOST_LIMIT = 3
+
+
+def _scrub(text):
+    return text.replace(FRED_KEY, '***') if FRED_KEY else text
+
+
+def fred_api_url(sid, start=None):
+    q = dict(series_id=sid, api_key=FRED_KEY, file_type='json')
+    if start:
+        q['observation_start'] = start
+    return 'https://api.stlouisfed.org/fred/series/observations?' + urllib.parse.urlencode(q)
+
+
 class Transports:
     """With curl present: curl over HTTP/1.1 with curl's own User-Agent (the request that works
     by hand), then the same with this script's name, then curl's default protocol. Python's own
@@ -219,6 +238,10 @@ def fetch(url, tries=2, budget=SERIES_BUDGET):
     """GET a URL as text: bounded retries with backoff, certificate checks always on.
     Every failed attempt is printed at once, so a slow source is visible, not silent."""
     errs, t0 = {}, time.monotonic()
+    host = urllib.parse.urlparse(url).netloc
+    if HOST_FAILS.get(host, 0) >= HOST_LIMIT:
+        raise RuntimeError(f'skipped: {host} refused the last {HOST_LIMIT} series this run')
+    k = 0
     for k in range(tries):
         for name in T.order():
             left = budget - (time.monotonic() - t0)
@@ -230,16 +253,18 @@ def fetch(url, tries=2, budget=SERIES_BUDGET):
                 T.fails[name] = 0
                 T.used[name] = T.used.get(name, 0) + 1
                 LAST['via'] = name
+                HOST_FAILS[host] = 0
                 return text
             except Exception as e:  # noqa: BLE001
                 T.fails[name] += 1
-                errs[name] = _short(e)
+                errs[name] = _scrub(_short(e))
                 _note(f'        {name} failed after {time.monotonic() - a0:.0f}s: {errs[name][:90]}')
         if time.monotonic() - t0 >= budget:
             errs['budget'] = f'gave up after {int(time.monotonic() - t0)}s'
             break
         if k < tries - 1:
             time.sleep(min(2 * 2 ** k, 6))
+    HOST_FAILS[host] = HOST_FAILS.get(host, 0) + 1
     raise RuntimeError(f'failed after {k + 1} round(s); ' + '; '.join(f'{n}: {m}' for n, m in errs.items()))
 
 
@@ -250,13 +275,15 @@ def diagnose():
               ('multpl', 'https://www.multpl.com/shiller-pe/table/by-month'),
               ('DQYDJ', DQYDJ_URL),
               ('Yahoo', 'https://query1.finance.yahoo.com/v8/finance/chart/SPY?range=5d&interval=1d')]
+    if FRED_KEY:
+        probes.insert(1, ('FRED API', fred_api_url('GS1', '2026-01-01')))
     has_curl = shutil.which('curl') is not None
     print(f'curl: {shutil.which("curl") or "not found"}')
     if has_curl:
         v = subprocess.run(['curl', '--version'], capture_output=True).stdout.decode().splitlines()
         print('  ' + (v[0] if v else '?'))
     for label, url in probes:
-        print(f'{label}: {url}')
+        print(f'{label}: {_scrub(url)}')
         if has_curl:
             for name, http1, ua in (('curl http/1.1, curl\'s own name', True, None), ('curl http/1.1, script name', True, UA),
                                     ('curl default protocol', False, None)):
@@ -267,7 +294,7 @@ def diagnose():
                     out = subprocess.run(cmd, capture_output=True, timeout=25)
                     res = out.stdout.decode().strip() or '-'
                     err = out.stderr.decode().strip().splitlines()
-                    print(f'  {name:32s} exit {out.returncode}  {res}' + (f'  {err[-1][:80]}' if out.returncode and err else ''))
+                    print(f'  {name:32s} exit {out.returncode}  {res}' + (f'  {_scrub(err[-1])[:80]}' if out.returncode and err else ''))
                 except subprocess.TimeoutExpired:
                     print(f'  {name:32s} no answer in {time.monotonic() - t0:.0f}s')
         t0 = time.monotonic()
@@ -277,13 +304,30 @@ def diagnose():
             txt = _urllib_get(url)
             print(f'  {"python":32s} ok  {len(txt)}B {time.monotonic() - t0:.1f}s')
         except Exception as e:  # noqa: BLE001
-            print(f'  {"python":32s} failed after {time.monotonic() - t0:.0f}s: {_short(e)[:90]}')
+            print(f'  {"python":32s} failed after {time.monotonic() - t0:.0f}s: {_scrub(_short(e))[:90]}')
         finally:
             PY_MAX = keep
         time.sleep(1)
 
 
 # ---------------------------------------------------------------- parsers
+def parse_fred_json(text):
+    """FRED API series/observations JSON -> list of (YYYY-MM-DD, float). '.' is skipped."""
+    data = json.loads(text)
+    if 'observations' not in data:
+        raise ValueError(_scrub(str(data.get('error_message', 'no observations in the FRED API reply')))[:160])
+    out = []
+    for o in data['observations']:
+        v = str(o.get('value', '')).strip()
+        if v in ('', '.'):
+            continue
+        try:
+            out.append((str(o['date'])[:10], float(v)))
+        except (ValueError, KeyError):
+            continue
+    return out
+
+
 def parse_fred_csv(text):
     """FRED fredgraph.csv -> list of (YYYY-MM-DD, float). '.' and blanks are skipped."""
     lines = [l.strip() for l in text.strip().splitlines() if l.strip()]
@@ -455,7 +499,7 @@ def months_between(a, b):
 
 def status_entry(sid, name, src, url, obs, err=None):
     if err or not obs:
-        return dict(id=sid, name=name, source=src, url=url, status='missing', error=str(err or 'no observations'))
+        return dict(id=sid, name=name, source=src, url=url, status='missing', error=_scrub(str(err or 'no observations')))
     return dict(id=sid, name=name, source=src, url=url, status='ok', first=obs[0][0], last=obs[-1][0], n=len(obs))
 
 
@@ -492,6 +536,7 @@ def build(log=None, only=None, max_minutes=30):
     budget runs out; whatever was not fetched is recorded as missing with the reason."""
     log = log or (lambda m: print(m, flush=True))
     T.reset()
+    HOST_FAILS.clear()
     today = dt.date.today()
     status, monthly, latest, weekly, wkeys = [], {}, {}, {}, set()
     todo = [x for x in tasks() if only is None or x[1] in only]
@@ -539,7 +584,20 @@ def build(log=None, only=None, max_minutes=30):
                             raise RuntimeError(f'multpl: {_short(e1)}; Shiller dataset: {_short(e2)}')
                         fb = dict(source=SHILLER_SRC, url=url2, fallback_for='multpl.com', primary_error=_short(e1))
                 else:
-                    obs = parse_fred_csv(fetch(url))
+                    obs = None
+                    if FRED_KEY:
+                        start = urllib.parse.parse_qs(urllib.parse.urlparse(url).query).get('cosd', [None])[0]
+                        try:
+                            obs = parse_fred_json(fetch(fred_api_url(sid, start), tries=2))
+                            LAST['via'] = 'FRED API, ' + (LAST['via'] or '')
+                        except Exception as e1:  # noqa: BLE001
+                            log(f'        FRED API failed ({_scrub(_short(e1))[:70]}); trying the FRED download')
+                            try:
+                                obs = parse_fred_csv(fetch(url))
+                            except Exception as e2:  # noqa: BLE001
+                                raise RuntimeError(_scrub(f'FRED API: {_short(e1)}; FRED download: {_short(e2)}'))
+                    if obs is None:
+                        obs = parse_fred_csv(fetch(url))
                 err = None if obs else 'no rows parsed'
             except KeyboardInterrupt:
                 raise
@@ -717,7 +775,8 @@ def main(argv):
     write_into_page(snap)
     if snap.get('transports'):
         print('Fetched via: ' + ', '.join(f'{k} {v}' for k, v in snap['transports'].items()))
-    print(f'Done: {ok} series loaded, {len(bad)} missing{": " + ", ".join(bad) if bad else ""}.')
+    kept = len(snap.get('kept', {}).get('ids', []))
+    print(f'Done: {ok - kept} series fetched{f", {kept} kept from the last run" if kept else ""}, {len(bad)} missing{": " + ", ".join(bad) if bad else ""}.')
     if bad:
         print('Missing series are flagged on the page. To retry only those: python3 refresh.py --retry-missing')
     print('Open allocation-model.html in a browser.')

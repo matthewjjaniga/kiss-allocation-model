@@ -25,6 +25,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Refresh the public data
         run: python3 refresh.py --keep-old --max-minutes 30
+        env:
+          FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
       - name: Save the new snapshot
         run: |
           git config user.name "github-actions[bot]"
