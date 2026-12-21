@@ -23,6 +23,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main        # the newest data, not the commit that started the run
       - name: Refresh the public data
         run: python3 refresh.py --keep-old --max-minutes 30
         env:
@@ -33,7 +35,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add snapshot.json allocation-model.html
           git diff --cached --quiet || git commit -m "Data refresh $(date -u +%Y-%m-%d)"
-          git push
+          git push || (git pull --rebase -X theirs && git push)
       - name: Build the site
         run: |
           mkdir -p _site

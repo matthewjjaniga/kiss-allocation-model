@@ -762,6 +762,7 @@ def main(argv):
         snap = merge(old, new, got)
         snap['status'] += [s for s in new['status'] if s['id'] not in {x['id'] for x in snap['status']}]
         snap.pop('retried', None)
+        snap.pop('kept', None)          # a note from an earlier run does not carry over
         if kept:
             snap['kept'] = dict(at=new['generated'], ids=kept)
             print(f'Kept the earlier data for {len(kept)} series that failed this run: {", ".join(kept)}')
